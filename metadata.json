@@ -1,0 +1,6 @@
+{
+  "name": "Cadence",
+  "description": "An English fluency studio for IT engineers featuring real-time native feedback, rapid-fire 10-20 question drills, roleplay scenarios, CEFR level diagnostics, and daily progress tracking.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
