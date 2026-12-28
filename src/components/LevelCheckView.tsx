@@ -1,9 +1,10 @@
 import { useCallback, useState } from 'react';
-import { ArrowLeft, ArrowRight, Loader2, Mic, MicOff, RotateCcw, Volume2 } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Loader2, RotateCcw, Volume2 } from 'lucide-react';
 import { LEVEL_CHECK_PROMPTS } from '../data/scenarios';
 import { evaluateLevelCheck } from '../lib/api';
 import { speakText, stopSpeaking, useSpeechInput } from '../lib/speech';
 import type { ActiveView, LevelCheckResult } from '../types';
+import { VoiceControl } from './VoiceControl';
 
 interface LevelCheckViewProps {
   lastResult: LevelCheckResult | null;
@@ -130,83 +131,78 @@ export function LevelCheckView({ lastResult, onComplete, onNavigate }: LevelChec
           </div>
           <p className="mt-2 text-xs text-[#64748B]">{currentPrompt.guidance}</p>
 
-          <textarea
-            rows={5}
-            value={currentAnswer}
-            onChange={(e) => {
-              const val = e.target.value;
-              setAnswers((prev) => {
-                const next = [...prev];
-                next[promptIndex] = val;
-                return next;
-              });
-            }}
-            placeholder="Speak with your microphone or type 2–4 natural sentences…"
-            className="mt-6 w-full resize-none rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] p-4 text-base leading-relaxed text-[#0F172A] placeholder:text-[#94A3B8] focus:border-[#0F52BA] focus:bg-white"
-          />
+          <div className="mt-6">
+            <VoiceControl
+              transcript={currentAnswer}
+              interimText={speech.interimText}
+              isListening={speech.isListening}
+              supported={speech.supported}
+              error={speech.error}
+              idleLabel="Speak Your Response"
+              submitLabel={isLast ? 'Calculate My Level' : 'Save & Next Prompt'}
+              onStart={speech.start}
+              onStop={() => {
+                const trailing = speech.stop();
+                if (trailing) {
+                  setAnswers((prev) => {
+                    const next = [...prev];
+                    const curr = next[promptIndex] ?? '';
+                    next[promptIndex] = curr.trim() ? `${curr.trim()} ${trailing}` : trailing;
+                    return next;
+                  });
+                }
+              }}
+              onClear={() => {
+                speech.stop();
+                setAnswers((prev) => {
+                  const next = [...prev];
+                  next[promptIndex] = '';
+                  return next;
+                });
+              }}
+              onSubmit={() => {
+                speech.stop();
+                stopSpeaking();
+                if (isLast) {
+                  void handleSubmitAll();
+                } else {
+                  setPromptIndex((i) => i + 1);
+                }
+              }}
+            />
+          </div>
 
-          {speech.interimText && <p className="mt-2 text-xs italic text-[#0F52BA]">Hearing: {speech.interimText}</p>}
-          {speech.error && <p className="mt-2 text-xs text-[#B45309]">{speech.error}</p>}
           {error && (
             <div className="mt-4 rounded-lg border border-[#FCA5A5] bg-[#FEF2F2] px-4 py-3 text-sm text-[#991B1B]">
               {error}
             </div>
           )}
 
-          <div className="mt-6 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
+          {promptIndex > 0 && (
+            <div className="mt-4 flex items-center justify-between">
               <button
                 type="button"
-                onClick={speech.toggle}
-                className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-sm font-medium whitespace-nowrap shrink-0 cursor-pointer ${
-                  speech.isListening
-                    ? 'border-[#DC2626] bg-[#FEF2F2] text-[#DC2626]'
-                    : 'border-[#CBD5E1] bg-white text-[#0F172A] hover:border-[#0F52BA] hover:text-[#0F52BA]'
-                }`}
+                onClick={() => {
+                  speech.stop();
+                  setPromptIndex((i) => i - 1);
+                }}
+                className="inline-flex items-center gap-1 rounded-lg px-3 py-2 text-sm font-medium text-[#64748B] hover:text-[#0F172A] cursor-pointer"
               >
-                {speech.isListening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-                {speech.isListening ? 'Stop Mic' : 'Speak'}
+                <ArrowLeft className="h-4 w-4" />
+                Previous Prompt
               </button>
-              {promptIndex > 0 && (
+              {isLast && (
                 <button
                   type="button"
-                  onClick={() => {
-                    speech.stop();
-                    setPromptIndex((i) => i - 1);
-                  }}
-                  className="inline-flex items-center gap-1 rounded-lg px-3 py-2 text-sm font-medium text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                  onClick={handleSubmitAll}
+                  className="inline-flex items-center gap-2 rounded-lg bg-[#0F52BA] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#0A3D8F] whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <ArrowLeft className="h-4 w-4" />
-                  Back
+                  Calculate My Level
+                  <ArrowRight className="h-4 w-4" />
                 </button>
               )}
             </div>
-
-            {isLast ? (
-              <button
-                type="button"
-                onClick={handleSubmitAll}
-                className="inline-flex items-center gap-2 rounded-lg bg-[#0F52BA] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#0A3D8F] whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Calculate My Level
-                <ArrowRight className="h-4 w-4" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={!currentAnswer.trim()}
-                onClick={() => {
-                  speech.stop();
-                  stopSpeaking();
-                  setPromptIndex((i) => i + 1);
-                }}
-                className="inline-flex items-center gap-2 rounded-lg bg-[#0F52BA] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#0A3D8F] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Next Prompt
-                <ArrowRight className="h-4 w-4" />
-              </button>
-            )}
-          </div>
+          )}
         </div>
       </div>
     );

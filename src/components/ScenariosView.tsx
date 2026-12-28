@@ -1,77 +1,88 @@
-import { useCallback, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, BookmarkCheck, Loader2, Mic, MicOff, Plus, Send, Volume2 } from 'lucide-react';
+import { useState } from 'react';
+import {
+  ArrowLeft,
+  ArrowUpRight,
+  BookmarkCheck,
+  Loader2,
+  Phone,
+  Plus,
+} from 'lucide-react';
 import { ROLEPLAY_SCENARIOS } from '../data/scenarios';
-import { finalizeRoleplaySummary, sendRoleplayTurn } from '../lib/api';
-import { speakText, stopSpeaking, useSpeechInput } from '../lib/speech';
+import { finalizeRoleplaySummary } from '../lib/api';
+import { stopSpeaking } from '../lib/speech';
 import { getLocalDateKey } from '../lib/storage';
 import type {
-  AnswerFeedback,
+  AccentCode,
+  ActiveView,
   CEFRLevel,
   FluencySession,
   RoleplayMessage,
   RoleplayScenario,
   RoleplaySummaryResponse,
+  StageEvent,
   VocabSuggestion,
 } from '../types';
-import { FeedbackPanel } from './FeedbackPanel';
+import { ScenarioCallView } from './ScenarioCallView';
 
 interface ScenariosViewProps {
   currentLevel: CEFRLevel | null;
+  accent: AccentCode;
+  recentWeaknesses: string[];
+  targetVocab: string[];
   savedTerms: Set<string>;
   onSaveVocab: (term: VocabSuggestion, level: CEFRLevel, source: string) => void;
   onSessionComplete: (session: FluencySession) => void;
+  onAddMemoryNote: (note: string) => void;
+  onNavigate: (view: ActiveView) => void;
 }
 
-const FILTER_CATEGORIES = ['All', 'Workplace Sync', 'Architecture', 'Incident Response', 'Career & Hiring', 'Leadership', 'Everyday Fluency'];
+const FILTER_CATEGORIES = [
+  'All',
+  'Workplace Sync',
+  'Architecture',
+  'Incident Response',
+  'Career & Hiring',
+  'Leadership',
+  'Everyday Fluency',
+];
 
 export function ScenariosView({
   currentLevel,
+  accent,
+  recentWeaknesses,
+  targetVocab,
   savedTerms,
   onSaveVocab,
   onSessionComplete,
+  onAddMemoryNote,
+  onNavigate,
 }: ScenariosViewProps) {
   const effectiveLevel: CEFRLevel = currentLevel ?? 'B2';
   const [filter, setFilter] = useState<string>('All');
   const [activeScenario, setActiveScenario] = useState<RoleplayScenario | null>(null);
-  const [customModalOpen, setCustomModalOpen] = useState<boolean>(false);
+  const [inCall, setInCall] = useState(false);
+  const [customModalOpen, setCustomModalOpen] = useState(false);
   const [customTitle, setCustomTitle] = useState('');
   const [customPartner, setCustomPartner] = useState('Alex Morgan, Tech Lead');
   const [customGoal, setCustomGoal] = useState('');
 
-  const [messages, setMessages] = useState<RoleplayMessage[]>([]);
-  const [inputText, setInputText] = useState('');
-  const [latestFeedback, setLatestFeedback] = useState<AnswerFeedback | null>(null);
-  const [quickHint, setQuickHint] = useState<string | null>(null);
-  const [sending, setSending] = useState(false);
   const [summarizing, setSummarizing] = useState(false);
   const [summary, setSummary] = useState<RoleplaySummaryResponse | null>(null);
+  const [stageHistory, setStageHistory] = useState<StageEvent[]>([]);
+  const [levelJourney, setLevelJourney] = useState<{ start: CEFRLevel; end: CEFRLevel }>({
+    start: effectiveLevel,
+    end: effectiveLevel,
+  });
   const [error, setError] = useState<string | null>(null);
-  const sessionStartRef = useRef<number>(Date.now());
-  const transcriptEndRef = useRef<HTMLDivElement | null>(null);
-
-  const handleTranscript = useCallback((chunk: string) => {
-    setInputText((prev) => (prev.trim() ? `${prev.trim()} ${chunk}` : chunk));
-  }, []);
-
-  const speech = useSpeechInput(handleTranscript);
 
   const startScenario = (scenario: RoleplayScenario) => {
     stopSpeaking();
-    setActiveScenario(scenario);
-    setSummary(null);
-    setLatestFeedback(null);
-    setQuickHint(`Try using one of these naturally: ${scenario.keyVocabFocus.slice(0, 2).join(', ')}.`);
     setError(null);
-    setInputText('');
-    sessionStartRef.current = Date.now();
-    const opening: RoleplayMessage = {
-      id: `m-0`,
-      role: 'partner',
-      text: scenario.openingLine,
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-    };
-    setMessages([opening]);
-    speakText(scenario.openingLine);
+    setSummary(null);
+    setStageHistory([]);
+    setActiveScenario(scenario);
+    setLevelJourney({ start: effectiveLevel, end: effectiveLevel });
+    setInCall(true);
   };
 
   const handleCreateCustom = (e: React.FormEvent) => {
@@ -87,7 +98,7 @@ export function ScenariosView({
       partnerRole: pRole || 'Engineering Partner',
       setting: customGoal.trim(),
       objective: customGoal.trim(),
-      openingLine: `Hey, thanks for making time to discuss "${customTitle.trim()}". How would you like to kick this off?`,
+      openingLine: `Hey, thanks for hopping on a call to discuss "${customTitle.trim()}". How would you like to kick this off?`,
       keyVocabFocus: ['clarify', 'trade-off', 'align on next steps'],
       isCustom: true,
     };
@@ -97,116 +108,123 @@ export function ScenariosView({
     startScenario(scenario);
   };
 
-  const sendMessage = async () => {
-    if (!activeScenario || !inputText.trim() || sending) return;
-    speech.stop();
-    stopSpeaking();
-    setError(null);
-    const userText = inputText.trim();
-    const userMsg: RoleplayMessage = {
-      id: `u-${Date.now()}`,
-      role: 'user',
-      text: userText,
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-    };
-    const nextHistory = [...messages, userMsg];
-    setMessages(nextHistory);
-    setInputText('');
-    setSending(true);
+  const handleCallFinish = async (result: {
+    messages: RoleplayMessage[];
+    stageHistory: StageEvent[];
+    startLevel: CEFRLevel;
+    endLevel: CEFRLevel;
+    finalStage: number;
+    durationMinutes: number;
+  }) => {
+    setInCall(false);
+    setStageHistory(result.stageHistory);
+    setLevelJourney({ start: result.startLevel, end: result.endLevel });
 
-    try {
-      const res = await sendRoleplayTurn({
-        scenario: activeScenario,
-        history: nextHistory,
-        userMessage: userText,
-        level: effectiveLevel,
-      });
-
-      const partnerMsg: RoleplayMessage = {
-        id: `p-${Date.now()}`,
-        role: 'partner',
-        text: res.partnerReply,
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      };
-
-      setMessages((prev) =>
-        prev.map((m) => (m.id === userMsg.id ? { ...m, feedback: res.turnFeedback } : m)).concat(partnerMsg)
-      );
-      setLatestFeedback(res.turnFeedback);
-      setQuickHint(res.quickHint);
-      speakText(res.partnerReply);
-      window.setTimeout(() => {
-        transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-      }, 60);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to send reply. Try again.');
-    } finally {
-      setSending(false);
-    }
-  };
-
-  const finishRoleplay = async () => {
-    if (!activeScenario || summarizing) return;
-    speech.stop();
-    stopSpeaking();
-    const userTurns = messages.filter((m) => m.role === 'user').length;
-    if (userTurns === 0) {
+    const userTurns = result.messages.filter((m) => m.role === 'user').length;
+    if (!activeScenario || userTurns === 0) {
       setActiveScenario(null);
       return;
     }
+
     setSummarizing(true);
     setError(null);
     try {
-      const result = await finalizeRoleplaySummary({
+      const report = await finalizeRoleplaySummary({
         scenarioTitle: activeScenario.title,
-        history: messages,
-        level: effectiveLevel,
+        history: result.messages,
+        level: result.endLevel,
+        startLevel: result.startLevel,
+        finalStage: result.finalStage,
       });
-      setSummary(result);
-      const durationMinutes = Math.max(2, Math.round((Date.now() - sessionStartRef.current) / 60000));
+      setSummary(report);
+      if (report.memoryNote) {
+        onAddMemoryNote(report.memoryNote);
+      }
       onSessionComplete({
         id: `rp-${Date.now()}`,
         date: getLocalDateKey(),
         isoDate: new Date().toISOString(),
         type: 'roleplay',
-        title: `Roleplay · ${activeScenario.title}`,
-        score: result.overallScore,
-        cefrEstimate: result.cefrEstimate,
-        durationMinutes,
+        title: `Roleplay Call · ${activeScenario.title} (${result.startLevel}→${result.endLevel})`,
+        score: report.overallScore,
+        cefrEstimate: report.cefrEstimate,
+        durationMinutes: result.durationMinutes,
         itemsCompleted: userTurns,
-        grammarScore: result.grammarAvg,
-        naturalnessScore: result.naturalnessAvg,
-        clarityScore: result.clarityAvg,
-        topTakeaway: result.focusAreas[0] || result.summary,
+        grammarScore: report.grammarAvg,
+        naturalnessScore: report.naturalnessAvg,
+        clarityScore: report.clarityAvg,
+        topTakeaway: report.focusAreas[0] || report.summary,
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not generate session report.');
+      setError(err instanceof Error ? err.message : 'Could not generate adaptive call report.');
     } finally {
       setSummarizing(false);
     }
   };
 
-  // Summary screen after finishing a roleplay
+  if (activeScenario && inCall) {
+    return (
+      <ScenarioCallView
+        scenario={activeScenario}
+        startLevel={effectiveLevel}
+        accent={accent}
+        recentWeaknesses={recentWeaknesses}
+        targetVocab={targetVocab}
+        onFinish={handleCallFinish}
+      />
+    );
+  }
+
+  if (summarizing) {
+    return (
+      <div className="mx-auto flex min-h-[60vh] max-w-[600px] flex-col items-center justify-center px-6 text-center">
+        <Loader2 className="h-7 w-7 animate-spin text-[#0F52BA]" />
+        <h2 className="mt-4 font-display text-xl font-semibold text-[#0F172A]">
+          Calculating your roleplay report &amp; next steps
+        </h2>
+        <p className="mt-2 text-sm text-[#64748B]">
+          Reviewing how you handled each stage and adapting your upcoming recommendations…
+        </p>
+      </div>
+    );
+  }
+
+  // Adaptive Summary Scorecard
   if (activeScenario && summary) {
     return (
-      <div className="mx-auto max-w-[920px] px-6 py-10 lg:px-10 space-y-8">
+      <div className="mx-auto max-w-[960px] px-6 py-10 lg:px-10 space-y-8">
         <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#E5E7EB] pb-6">
           <div>
-            <p className="text-sm font-medium text-[#047857]">Roleplay scorecard</p>
+            <p className="text-sm font-medium text-[#047857]">Adaptive roleplay call scorecard</p>
             <h1 className="mt-1 font-display text-3xl font-semibold text-[#0F172A]">{activeScenario.title}</h1>
-            <p className="mt-1 text-sm text-[#64748B]">with {activeScenario.partnerName} · {summary.cefrEstimate} band</p>
+            <p className="mt-1 text-sm text-[#64748B]">
+              with {activeScenario.partnerName} · Level journey:{' '}
+              <span className="font-mono font-medium text-[#0F172A]">
+                {levelJourney.start} → {levelJourney.end}
+              </span>
+            </p>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setActiveScenario(null);
-              setSummary(null);
-            }}
-            className="inline-flex items-center gap-2 rounded-lg border border-[#CBD5E1] bg-white px-4 py-2 text-sm font-medium text-[#0F172A] hover:border-[#0F52BA] hover:text-[#0F52BA] whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <ArrowLeft className="h-4 w-4" />
-            All Scenarios
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => startScenario(activeScenario)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F52BA] px-4 py-2 text-sm font-medium text-white hover:bg-[#0A3D8F] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Phone className="h-4 w-4" />
+              Call Again
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveScenario(null);
+                setSummary(null);
+              }}
+              className="inline-flex items-center gap-2 rounded-lg border border-[#CBD5E1] bg-white px-4 py-2 text-sm font-medium text-[#0F172A] hover:border-[#0F52BA] hover:text-[#0F52BA] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              All Scenarios
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-2 gap-6 sm:grid-cols-4 border-b border-[#E5E7EB] pb-8">
@@ -230,6 +248,28 @@ export function ScenariosView({
 
         <p className="text-base leading-relaxed text-[#334155]">{summary.summary}</p>
 
+        {stageHistory.length > 0 && (
+          <div className="rounded-xl border border-[#E5E7EB] bg-white p-6">
+            <h2 className="font-display text-base font-semibold text-[#0F172A]">Stage progression during your call</h2>
+            <div className="mt-4 divide-y divide-[#E5E7EB]">
+              {stageHistory.map((ev, idx) => (
+                <div key={idx} className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-sm">
+                  <div>
+                    <span className="font-medium text-[#0F172A]">
+                      Stage {ev.stage}: {ev.stageTitle}
+                    </span>
+                    <span className="ml-2 text-xs text-[#64748B]">{ev.reason}</span>
+                  </div>
+                  <span className="font-mono text-xs font-medium text-[#0F52BA]">
+                    Turn {ev.turnNumber} · {ev.level}
+                    {ev.change === 'up' ? ' ↑' : ev.change === 'down' ? ' ↓' : ''}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         <div className="grid grid-cols-1 gap-6 sm:grid-cols-2">
           <div className="rounded-xl border border-[#E5E7EB] bg-white p-6">
             <h2 className="font-display text-base font-semibold text-[#047857]">What you did well</h2>
@@ -248,6 +288,54 @@ export function ScenariosView({
             </ul>
           </div>
         </div>
+
+        {(summary.whatToAdd.length > 0 || summary.nextSteps.length > 0) && (
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+            {summary.whatToAdd.length > 0 && (
+              <div className="rounded-xl border border-[#E5E7EB] bg-white p-6">
+                <h2 className="font-display text-base font-semibold text-[#0F172A]">What to add to your speaking</h2>
+                <ul className="mt-3 space-y-2 text-sm text-[#334155]">
+                  {summary.whatToAdd.map((item, i) => (
+                    <li key={i}>• {item}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {summary.nextSteps.length > 0 && (
+              <div className="rounded-xl border border-[#E5E7EB] bg-white p-6">
+                <h2 className="font-display text-base font-semibold text-[#0F172A]">
+                  Calculated next steps (target {summary.recommendedNextLevel})
+                </h2>
+                <div className="mt-3 divide-y divide-[#E5E7EB]">
+                  {summary.nextSteps.map((step, i) => (
+                    <div key={i} className="flex items-start justify-between gap-4 py-3">
+                      <div>
+                        <p className="text-sm font-semibold text-[#0F172A]">{step.title}</p>
+                        <p className="mt-0.5 text-xs text-[#475569]">{step.reason}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (step.targetType === 'scenarios') {
+                            setActiveScenario(null);
+                            setSummary(null);
+                          } else {
+                            onNavigate(step.targetType);
+                          }
+                        }}
+                        className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-[#0F52BA] hover:text-[#0A3D8F] cursor-pointer"
+                      >
+                        Go
+                        <ArrowUpRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {summary.vocabSuggestions.length > 0 && (
           <div className="rounded-xl border border-[#E5E7EB] bg-white p-6">
@@ -273,7 +361,8 @@ export function ScenariosView({
                   <div key={v.term} className="flex items-start justify-between gap-4 py-3.5">
                     <div>
                       <p className="text-sm font-semibold text-[#0F172A]">
-                        {v.term} <span className="font-mono text-xs font-normal text-[#64748B]">{v.pronunciation}</span>
+                        {v.term}{' '}
+                        <span className="font-mono text-xs font-normal text-[#64748B]">{v.pronunciation}</span>
                       </p>
                       <p className="mt-0.5 text-xs text-[#475569]">{v.definition}</p>
                     </div>
@@ -297,168 +386,6 @@ export function ScenariosView({
     );
   }
 
-  // Active Roleplay Conversation Room
-  if (activeScenario) {
-    return (
-      <div className="mx-auto max-w-[1280px] px-6 py-8 lg:px-10">
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E5E7EB] pb-5">
-          <div>
-            <button
-              type="button"
-              onClick={() => {
-                speech.stop();
-                stopSpeaking();
-                setActiveScenario(null);
-              }}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#64748B] hover:text-[#0F172A] cursor-pointer"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" />
-              Back to Scenarios
-            </button>
-            <h1 className="mt-1 font-display text-2xl font-semibold text-[#0F172A]">{activeScenario.title}</h1>
-            <p className="mt-0.5 text-xs text-[#64748B]">
-              Partner: {activeScenario.partnerName}, {activeScenario.partnerRole} · {activeScenario.difficulty} level
-            </p>
-          </div>
-
-          <button
-            type="button"
-            disabled={summarizing}
-            onClick={finishRoleplay}
-            className="inline-flex items-center gap-2 rounded-lg border border-[#CBD5E1] bg-white px-4 py-2 text-sm font-medium text-[#0F172A] hover:border-[#0F52BA] hover:text-[#0F52BA] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-          >
-            {summarizing ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-            End &amp; Score Session
-          </button>
-        </div>
-
-        <div className="mt-6 grid grid-cols-1 gap-8 lg:grid-cols-12">
-          {/* Conversation Stage */}
-          <div className="flex flex-col rounded-xl border border-[#E5E7EB] bg-white lg:col-span-7">
-            <div className="border-b border-[#E5E7EB] px-6 py-4 text-xs text-[#475569]">
-              <span className="font-semibold text-[#0F172A]">Goal:</span> {activeScenario.objective}
-            </div>
-
-            <div className="flex-1 space-y-5 overflow-y-auto px-6 py-6 max-h-[520px] min-h-[340px]">
-              {messages.map((msg) => (
-                <div
-                  key={msg.id}
-                  className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
-                >
-                  <div className="flex items-center gap-2 text-[11px] text-[#64748B]">
-                    <span>{msg.role === 'partner' ? activeScenario.partnerName : 'You'}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono">{msg.timestamp}</span>
-                    {msg.role === 'partner' && (
-                      <button
-                        type="button"
-                        aria-label="Replay message"
-                        onClick={() => speakText(msg.text)}
-                        className="ml-1 text-[#0F52BA] hover:text-[#0A3D8F] cursor-pointer"
-                      >
-                        <Volume2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-                  <div
-                    className={`mt-1.5 max-w-[85%] rounded-xl px-4 py-3 text-sm leading-relaxed ${
-                      msg.role === 'user'
-                        ? 'bg-[#0F52BA] text-white'
-                        : 'bg-[#F1F5F9] text-[#0F172A]'
-                    }`}
-                  >
-                    {msg.text}
-                  </div>
-                </div>
-              ))}
-              {sending && (
-                <div className="flex items-center gap-2 text-xs text-[#64748B]">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0F52BA]" />
-                  {activeScenario.partnerName} is replying and scoring your phrasing…
-                </div>
-              )}
-              <div ref={transcriptEndRef} />
-            </div>
-
-            {/* Reply Composer */}
-            <div className="border-t border-[#E5E7EB] p-4 space-y-3">
-              {quickHint && (
-                <p className="text-xs text-[#475569]">
-                  <span className="font-medium text-[#0F52BA]">Idea:</span> {quickHint}
-                </p>
-              )}
-              {error && <p className="text-xs text-[#B91C1C]">{error}</p>}
-              {speech.interimText && <p className="text-xs italic text-[#0F52BA]">Hearing: {speech.interimText}</p>}
-              {speech.error && <p className="text-xs text-[#B45309]">{speech.error}</p>}
-
-              <div className="flex items-end gap-2">
-                <button
-                  type="button"
-                  onClick={speech.toggle}
-                  aria-label={speech.isListening ? 'Stop voice input' : 'Start voice input'}
-                  className={`inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border transition-colors cursor-pointer ${
-                    speech.isListening
-                      ? 'border-[#DC2626] bg-[#FEF2F2] text-[#DC2626]'
-                      : 'border-[#CBD5E1] bg-white text-[#334155] hover:border-[#0F52BA] hover:text-[#0F52BA]'
-                  }`}
-                >
-                  {speech.isListening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-                </button>
-                <textarea
-                  rows={2}
-                  value={inputText}
-                  onChange={(e) => setInputText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
-                      e.preventDefault();
-                      void sendMessage();
-                    }
-                  }}
-                  placeholder={`Reply to ${activeScenario.partnerName}…`}
-                  className="flex-1 resize-none rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-3.5 py-2.5 text-sm text-[#0F172A] placeholder:text-[#94A3B8] focus:border-[#0F52BA] focus:bg-white"
-                />
-                <button
-                  type="button"
-                  disabled={!inputText.trim() || sending}
-                  onClick={sendMessage}
-                  className="inline-flex h-11 items-center gap-1.5 rounded-lg bg-[#0F52BA] px-4 text-sm font-medium text-white hover:bg-[#0A3D8F] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Send className="h-4 w-4" />
-                  Send
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {/* Live Feedback Side Deck */}
-          <aside className="lg:col-span-5">
-            <div className="rounded-xl border border-[#E5E7EB] bg-white p-6">
-              {latestFeedback ? (
-                <FeedbackPanel
-                  feedback={latestFeedback}
-                  savedTerms={savedTerms}
-                  onSaveVocab={onSaveVocab}
-                  sourceLabel={activeScenario.title}
-                />
-              ) : (
-                <div className="py-10 text-center">
-                  <p className="font-display text-lg font-semibold text-[#0F172A]">Live coaching deck</p>
-                  <p className="mx-auto mt-2 max-w-[34ch] text-sm leading-relaxed text-[#64748B]">
-                    Send your first reply to receive instant feedback on naturalness, grammar, and stronger IT engineering phrasing.
-                  </p>
-                  <div className="mt-6 border-t border-[#E5E7EB] pt-5 text-left">
-                    <p className="text-xs font-medium text-[#64748B]">Target vocabulary for this scene</p>
-                    <p className="mt-1.5 text-sm text-[#0F172A]">{activeScenario.keyVocabFocus.join(' · ')}</p>
-                  </div>
-                </div>
-              )}
-            </div>
-          </aside>
-        </div>
-      </div>
-    );
-  }
-
   // Scenario Directory View
   const filtered =
     filter === 'All'
@@ -469,12 +396,12 @@ export function ScenariosView({
     <div className="mx-auto max-w-[1280px] px-6 py-10 lg:px-10 lg:py-12 space-y-8">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <p className="text-sm font-medium text-[#0F52BA]">Interactive Roleplay Studio</p>
+          <p className="text-sm font-medium text-[#0F52BA]">Live Adaptive Roleplay Calls</p>
           <h1 className="mt-2 font-display text-3xl font-semibold tracking-tight text-[#0F172A] sm:text-4xl">
-            Practice real conversations before they happen.
+            Practice real conversations in call mode.
           </h1>
           <p className="mt-2 max-w-[60ch] text-base text-[#475569]">
-            Speak with realistic native engineering partners while receiving turn-by-turn phrasing upgrades on the side.
+            Every scenario opens as a live voice call. Your partner talks back, raises the stage and difficulty as you improve, and calculates concrete next steps when you hang up.
           </p>
         </div>
 
@@ -487,6 +414,12 @@ export function ScenariosView({
           Custom Scenario
         </button>
       </div>
+
+      {error && (
+        <div className="rounded-lg border border-[#FCA5A5] bg-[#FEF2F2] px-4 py-3 text-sm text-[#991B1B]">
+          {error}
+        </div>
+      )}
 
       {/* Category Filter Tabs */}
       <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[#F1F5F9] p-1 w-fit">
@@ -542,16 +475,14 @@ export function ScenariosView({
               <p className="mt-2 flex-1 text-xs leading-relaxed text-[#475569]">
                 {scenario.objective}
               </p>
-              <p className="mt-4 text-xs text-[#64748B]">
-                With {scenario.partnerName}
-              </p>
+              <p className="mt-4 text-xs text-[#64748B]">With {scenario.partnerName}</p>
               <button
                 type="button"
                 onClick={() => startScenario(scenario)}
-                className="mt-4 inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#E5E7EB] bg-[#F8FAFC] px-4 py-2 text-sm font-medium text-[#0F172A] transition-colors hover:border-[#0F52BA] hover:bg-[#EFF6FF] hover:text-[#0F52BA] whitespace-nowrap shrink-0 cursor-pointer"
+                className="mt-4 inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#0F52BA] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#0A3D8F] whitespace-nowrap shrink-0 cursor-pointer"
               >
-                Start Roleplay
-                <ArrowRight className="h-3.5 w-3.5" />
+                <Phone className="h-3.5 w-3.5" />
+                Start Roleplay Call
               </button>
             </div>
           </article>
@@ -562,7 +493,7 @@ export function ScenariosView({
       {customModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0F172A]/40 p-4">
           <div className="w-full max-w-md rounded-xl border border-[#E5E7EB] bg-white p-6 shadow-xl">
-            <h2 className="font-display text-xl font-semibold text-[#0F172A]">Create a custom roleplay</h2>
+            <h2 className="font-display text-xl font-semibold text-[#0F172A]">Create a custom roleplay call</h2>
             <p className="mt-1 text-xs text-[#64748B]">Practice an upcoming meeting, client call, or interview.</p>
 
             <form onSubmit={handleCreateCustom} className="mt-5 space-y-4">
@@ -592,7 +523,7 @@ export function ScenariosView({
                   rows={3}
                   value={customGoal}
                   onChange={(e) => setCustomGoal(e.target.value)}
-                  placeholder="What do you want to achieve calmly and clearly in this conversation?"
+                  placeholder="What do you want to achieve calmly and clearly on this call?"
                   className="mt-1.5 w-full resize-none rounded-lg border border-[#CBD5E1] px-3.5 py-2 text-sm text-[#0F172A] focus:border-[#0F52BA]"
                 />
               </div>
@@ -608,7 +539,7 @@ export function ScenariosView({
                   type="submit"
                   className="rounded-lg bg-[#0F52BA] px-4 py-2 text-sm font-medium text-white hover:bg-[#0A3D8F] cursor-pointer"
                 >
-                  Launch Scene
+                  Launch Call
                 </button>
               </div>
             </form>

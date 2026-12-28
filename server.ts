@@ -11,7 +11,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const MODEL = 'gemini-helium';
+const MODEL = 'gemini-3.5-flash-lite';
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -19,7 +19,7 @@ const ai = new GoogleGenAI({
 });
 
 const app = express();
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '4mb' }));
 
 const VOCAB_SUGGESTION_SCHEMA = {
   type: 'object',
@@ -69,6 +69,14 @@ const FEEDBACK_SCHEMA = {
       type: 'array',
       items: VOCAB_SUGGESTION_SCHEMA,
     },
+    pronunciationNote: {
+      type: 'string',
+      description: 'Short 1-sentence note on word pronunciation, stress, or vocal clarity actually heard in the audio (empty string if no audio clip provided).',
+    },
+    toneAndPaceNote: {
+      type: 'string',
+      description: 'Short 1-sentence note on speaking speed (WPM), hesitation pauses, confidence, and rhythm.',
+    },
   },
   required: [
     'overallScore',
@@ -83,6 +91,8 @@ const FEEDBACK_SCHEMA = {
     'grammarFixes',
     'fillerWords',
     'vocabSuggestions',
+    'pronunciationNote',
+    'toneAndPaceNote',
   ],
 } as const;
 
@@ -94,38 +104,112 @@ function parseJsonResponse<T>(raw: string | undefined, fallbackLabel: string): T
   return JSON.parse(cleaned) as T;
 }
 
+interface ValidAudioClip {
+  mimeType: string;
+  data: string;
+}
+
+const ALLOWED_AUDIO_MIMES = new Set(['audio/webm', 'audio/mp4', 'audio/ogg', 'audio/wav']);
+
+function sanitizeAudioClip(raw: unknown): ValidAudioClip | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as { mimeType?: unknown; data?: unknown };
+  const mime = String(obj.mimeType || '').split(';')[0].trim().toLowerCase();
+  const data = typeof obj.data === 'string' ? obj.data.trim() : '';
+  if (!ALLOWED_AUDIO_MIMES.has(mime) || data.length < 100 || data.length > 3_000_000) {
+    return null;
+  }
+  return { mimeType: mime, data };
+}
+
+function sanitizeFluencyMetrics(raw: unknown) {
+  if (!raw || typeof raw !== 'object') return null;
+  const m = raw as Record<string, unknown>;
+  const wpm = Math.max(0, Math.min(280, Math.round(Number(m.wpm) || 0)));
+  const durationSec = Math.max(0, Math.min(300, Number(m.durationSec) || 0));
+  const wordCount = Math.max(0, Math.min(1000, Math.round(Number(m.wordCount) || 0)));
+  const pauseCount = Math.max(0, Math.min(200, Math.round(Number(m.pauseCount) || 0)));
+  const longestPauseSec = Math.max(0, Math.min(60, Number(m.longestPauseSec) || 0));
+  const speakingRatio = Math.max(0, Math.min(100, Math.round(Number(m.speakingRatio) || 0)));
+  const volRaw = String(m.volumeConsistency || 'steady');
+  const volumeConsistency = volRaw === 'soft' || volRaw === 'uneven' ? volRaw : 'steady';
+  const paceRaw = String(m.paceLabel || 'Natural pace');
+  const paceLabel =
+    paceRaw === 'Slow & hesitant' || paceRaw === 'Fast' || paceRaw === 'Rushed' ? paceRaw : 'Natural pace';
+  return { wpm, durationSec, wordCount, pauseCount, longestPauseSec, speakingRatio, volumeConsistency, paceLabel };
+}
+
+function formatMetricsNote(metrics: ReturnType<typeof sanitizeFluencyMetrics>, hasAudio: boolean): string {
+  const parts: string[] = [];
+  if (metrics) {
+    parts.push(
+      `Measured local vocal fluency: ${metrics.wpm} WPM (${metrics.paceLabel}), ${metrics.durationSec}s spoken, ${metrics.pauseCount} pauses (>=0.7s), longest pause ${metrics.longestPauseSec}s, active speech ratio ${metrics.speakingRatio}%, volume ${metrics.volumeConsistency}.`
+    );
+  }
+  if (hasAudio) {
+    parts.push(
+      'An actual audio recording of the learner speaking this turn is attached. LISTEN directly to pronunciation, word stress, intonation, confidence, hesitation sounds (uh/um), and rhythm — include those in fillerWords, pronunciationNote, and toneAndPaceNote.'
+    );
+  } else {
+    parts.push(
+      'No raw audio clip was attached for this turn; base toneAndPaceNote on the measured vocal metrics (if present) and leave pronunciationNote empty.'
+    );
+  }
+  return parts.join('\n');
+}
+
 async function runGeminiJson<T>(options: {
   input: string;
   systemInstruction: string;
   schema: Record<string, unknown>;
   thinkingLevel?: 'minimal' | 'low' | 'medium';
+  audioClip?: ValidAudioClip | null;
   label: string;
-}): Promise<T> {
+}): Promise<{ data: T; voiceAnalyzed: boolean }> {
   if (!process.env.GEMINI_API_KEY) {
     const err = new Error('GEMINI_API_KEY is not configured. Please add your API key in Settings > Secrets.');
     (err as Error & { status?: number }).status = 500;
     throw err;
   }
 
+  const callModel = async (includeAudio: boolean) => {
+    const inputPayload =
+      includeAudio && options.audioClip
+        ? [
+            { type: 'audio' as const, mime_type: options.audioClip.mimeType, data: options.audioClip.data },
+            { type: 'text' as const, text: options.input },
+          ]
+        : options.input;
+
+    const interaction = await ai.interactions.create({
+      model: MODEL,
+      input: inputPayload,
+      system_instruction: options.systemInstruction,
+      generation_config: { thinking_level: options.thinkingLevel ?? 'low' },
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: options.schema,
+      },
+      store: false,
+    });
+    return parseJsonResponse<T>(interaction.output_text, options.label);
+  };
+
   let lastError: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const interaction = await ai.interactions.create({
-        model: MODEL,
-        input: options.input,
-        system_instruction: options.systemInstruction,
-        generation_config: { thinking_level: options.thinkingLevel ?? 'low' },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: options.schema,
-        },
-        store: false,
-      });
-      return parseJsonResponse<T>(interaction.output_text, options.label);
+      const data = await callModel(Boolean(options.audioClip));
+      return { data, voiceAnalyzed: Boolean(options.audioClip) };
     } catch (err) {
       lastError = err;
       const status = (err as { status?: number })?.status;
+      const msg = String((err as { message?: string })?.message || '');
+      // If multimodal audio format rejected, retry once cleanly with text + fluency metrics
+      if (options.audioClip && (status === 400 || status === 415 || /audio|mime|unsupported/i.test(msg))) {
+        const data = await callModel(false);
+        return { data, voiceAnalyzed: false };
+      }
       if (attempt === 0 && (status === 503 || status === 500 || status === 502 || !status)) {
         await new Promise((resolve) => setTimeout(resolve, 600));
         continue;
@@ -162,7 +246,11 @@ function clampScore(n: unknown): number {
   return Math.max(0, Math.min(100, Math.round(num)));
 }
 
-function normalizeFeedback(raw: Record<string, unknown>) {
+function normalizeFeedback(
+  raw: Record<string, unknown>,
+  fluencyMetrics?: ReturnType<typeof sanitizeFluencyMetrics>,
+  voiceAnalyzed?: boolean
+) {
   return {
     overallScore: clampScore(raw.overallScore),
     grammarScore: clampScore(raw.grammarScore),
@@ -176,6 +264,112 @@ function normalizeFeedback(raw: Record<string, unknown>) {
     grammarFixes: Array.isArray(raw.grammarFixes) ? raw.grammarFixes.slice(0, 4) : [],
     fillerWords: Array.isArray(raw.fillerWords) ? raw.fillerWords.map(String).slice(0, 6) : [],
     vocabSuggestions: Array.isArray(raw.vocabSuggestions) ? raw.vocabSuggestions.slice(0, 3) : [],
+    pronunciationNote: String(raw.pronunciationNote ?? '').trim() || undefined,
+    toneAndPaceNote: String(raw.toneAndPaceNote ?? '').trim() || undefined,
+    fluencyMetrics: fluencyMetrics ?? undefined,
+    voiceAnalyzed: Boolean(voiceAnalyzed),
+  };
+}
+
+const CEFR_ORDER = ['A2', 'B1', 'B2', 'C1', 'C2'] as const;
+type CefrBand = (typeof CEFR_ORDER)[number];
+
+const RAPID_FIRE_STAGE_TITLES: Record<number, string> = {
+  1: 'Warm-up & Clarity',
+  2: 'Depth & Examples',
+  3: 'Pressure & Trade-offs',
+  4: 'Staff-Level Synthesis',
+};
+
+const ROLEPLAY_STAGE_TITLES: Record<number, string> = {
+  1: 'Opening & Context',
+  2: 'Deepening & Trade-offs',
+  3: 'Pushback & Edge Cases',
+  4: 'Executive Wrap-up',
+};
+
+const NEXT_STEP_SCHEMA = {
+  type: 'object',
+  properties: {
+    title: { type: 'string', description: 'Short concrete action title (4-8 words).' },
+    reason: { type: 'string', description: 'One concise sentence explaining why this targets a real gap from this session.' },
+    targetType: { type: 'string', enum: ['rapid-fire', 'scenarios', 'vocabulary', 'coach'] },
+    recommendedLevel: { type: 'string', enum: ['A2', 'B1', 'B2', 'C1', 'C2'] },
+  },
+  required: ['title', 'reason', 'targetType', 'recommendedLevel'],
+} as const;
+
+function normalizeCefr(raw: unknown): CefrBand {
+  const s = String(raw || '').toUpperCase();
+  return (CEFR_ORDER as readonly string[]).includes(s) ? (s as CefrBand) : 'B2';
+}
+
+function shiftCefrLevel(level: CefrBand, delta: -1 | 0 | 1): CefrBand {
+  const idx = CEFR_ORDER.indexOf(level);
+  const nextIdx = Math.max(0, Math.min(CEFR_ORDER.length - 1, idx + delta));
+  return CEFR_ORDER[nextIdx];
+}
+
+function computeAdaptiveTransition(params: {
+  mode: 'rapid-fire' | 'roleplay';
+  currentStage: number;
+  currentLevel: CefrBand;
+  turnNumber: number;
+  totalTurns?: number;
+  latestScore: number;
+  recentScores: number[];
+}) {
+  const titles = params.mode === 'rapid-fire' ? RAPID_FIRE_STAGE_TITLES : ROLEPLAY_STAGE_TITLES;
+  const clampedCurrentStage = Math.max(1, Math.min(4, params.currentStage || 1));
+  const windowScores = [...params.recentScores.slice(-2), params.latestScore];
+  const avgRecent = windowScores.reduce((acc, s) => acc + s, 0) / windowScores.length;
+
+  let targetStage = clampedCurrentStage;
+  if (params.mode === 'rapid-fire' && params.totalTurns && params.totalTurns > 0) {
+    const stepSize = Math.max(2, Math.ceil(params.totalTurns / 4));
+    const milestoneStage = Math.min(4, Math.floor(params.turnNumber / stepSize) + 1);
+    targetStage = Math.max(clampedCurrentStage, milestoneStage);
+  } else {
+    const milestoneStage = Math.min(4, Math.floor(params.turnNumber / 2) + 1);
+    targetStage = Math.max(clampedCurrentStage, milestoneStage);
+  }
+
+  let levelChanged: 'up' | 'down' | 'same' = 'same';
+  let adaptedLevel = params.currentLevel;
+
+  // Adapt CEFR band on stage boundaries or clear performance spikes/dips after at least 2 turns
+  const atCheckPoint = params.turnNumber >= 2 && (targetStage > clampedCurrentStage || params.turnNumber % 3 === 0);
+  if (atCheckPoint) {
+    if (avgRecent >= 80 && params.currentLevel !== 'C2') {
+      adaptedLevel = shiftCefrLevel(params.currentLevel, 1);
+      levelChanged = 'up';
+    } else if (avgRecent < 54 && params.currentLevel !== 'A2') {
+      adaptedLevel = shiftCefrLevel(params.currentLevel, -1);
+      levelChanged = 'down';
+    }
+  }
+
+  const stageTitle = titles[targetStage] || titles[4];
+  let stageAnnouncement = '';
+  if (targetStage > clampedCurrentStage && levelChanged === 'up') {
+    stageAnnouncement = `Stage ${targetStage}: ${stageTitle} — Level up to ${adaptedLevel}!`;
+  } else if (targetStage > clampedCurrentStage && levelChanged === 'down') {
+    stageAnnouncement = `Stage ${targetStage}: ${stageTitle} — Dialing to ${adaptedLevel} to lock clarity.`;
+  } else if (targetStage > clampedCurrentStage) {
+    stageAnnouncement = `Stage ${targetStage}: ${stageTitle}`;
+  } else if (levelChanged === 'up') {
+    stageAnnouncement = `Level up to ${adaptedLevel} — stepping up challenge!`;
+  } else if (levelChanged === 'down') {
+    stageAnnouncement = `Adapting to ${adaptedLevel} for sharper focus.`;
+  }
+
+  return {
+    nextStage: targetStage,
+    stageTitle,
+    adaptedLevel,
+    levelChanged,
+    stageAnnouncement,
+    avgRecent: Math.round(avgRecent),
   };
 }
 
@@ -186,17 +380,20 @@ app.get('/api/health', (_req: Request, res: Response) => {
 app.post('/api/coach/chat', async (req: Request, res: Response) => {
   try {
     const profile = req.body?.profile ?? {};
-    const history = Array.isArray(req.body?.history) ? req.body.history.slice(-18) : [];
+    const history = Array.isArray(req.body?.history) ? req.body.history.slice(-40) : [];
     const userMessage = String(req.body?.userMessage || '').trim().slice(0, 2000);
     const weaknesses = Array.isArray(req.body?.recentWeaknesses)
-      ? req.body.recentWeaknesses.map(String).slice(0, 5)
+      ? req.body.recentWeaknesses.map(String).slice(0, 8)
       : [];
     const targetVocab = Array.isArray(req.body?.targetVocab)
       ? req.body.targetVocab.map(String).slice(0, 6)
       : [];
+    const callMode = req.body?.mode === 'call';
+    const audioClip = sanitizeAudioClip(req.body?.audioClip);
+    const fluencyMetrics = sanitizeFluencyMetrics(req.body?.fluencyMetrics);
 
     if (!userMessage) {
-      res.status(400).json({ error: 'Message cannot be empty.' });
+      res.status(400).json({ error: 'Spoken message cannot be empty.' });
       return;
     }
 
@@ -208,8 +405,8 @@ app.post('/api/coach/chat', async (req: Request, res: Response) => {
     const cefrLevel = String(profile.cefrLevel || 'B2').slice(0, 4);
 
     const transcript = history
-      .map((m: { role?: string; text?: string }) =>
-        `${m.role === 'coach' ? coachName : learnerName}: ${String(m.text || '').slice(0, 600)}`
+      .map((m: { role?: string; text?: string }, i: number) =>
+        `[Turn ${i + 1}] ${m.role === 'coach' ? coachName : learnerName}: ${String(m.text || '').slice(0, 600)}`
       )
       .join('\n');
 
@@ -218,44 +415,50 @@ app.post('/api/coach/chat', async (req: Request, res: Response) => {
       properties: {
         coachReply: {
           type: 'string',
-          description: 'Warm, natural 2-4 sentence one-to-one spoken reply as a personal native English tutor and friend. Address the user naturally, respond genuinely to their ideas, and ask one engaging follow-up question.',
+          description: callMode
+            ? 'Super crisp, natural 1-2 sentence phone-call reply (plain spoken English, zero markdown) reacting warmly to what the user just said and ending with one quick conversational question.'
+            : 'Warm, natural 2-3 sentence SPOKEN reply (plain text, zero markdown or bullets) as a dedicated 1-on-1 native English voice partner. Directly build on the full conversation context and end with one short natural follow-up question.',
         },
         suggestedReplies: {
           type: 'array',
           items: { type: 'string' },
-          description: '2 short natural ways the user could continue the conversation if they want a nudge.',
+          description: '2 short natural spoken phrases the user could try saying aloud next.',
         },
         memoryNote: {
           type: 'string',
-          description: 'Optional 1 short sentence capturing a recurring speaking habit or topic to remember for this learner (empty string if nothing notable).',
+          description: 'One short sentence capturing an important fact, topic, or recurring speaking habit to remember for future turns (empty string if nothing new).',
         },
         turnFeedback: FEEDBACK_SCHEMA,
       },
       required: ['coachReply', 'suggestedReplies', 'memoryNote', 'turnFeedback'],
     };
 
-    const raw = await runGeminiJson<{
+    const { data: raw, voiceAnalyzed } = await runGeminiJson<{
       coachReply: string;
       suggestedReplies: string[];
       memoryNote: string;
       turnFeedback: Record<string, unknown>;
     }>({
-      label: 'personal 1-on-1 coach chat',
-      thinkingLevel: 'low',
+      label: callMode ? 'live voice call turn' : 'personal 1-on-1 voice coach chat',
+      thinkingLevel: 'minimal',
+      audioClip,
       schema,
-      systemInstruction: `You are ${coachName}, ${learnerName}'s private, dedicated 1-on-1 native English conversation partner and coach.
+      systemInstruction: `You are ${coachName}, ${learnerName}'s private, dedicated 1-on-1 native English VOICE conversation partner${callMode ? ' currently on a LIVE PHONE CALL' : ''}.
+The learner is speaking out loud via microphone (ignore minor speech-to-text punctuation gaps — focus on spoken grammar, phrasing, naturalness, vocabulary, pronunciation, pace, and flow).
+
 Learner profile:
 - Name: ${learnerName}
 - Role: ${learnerRole}
 - Primary goal: ${learnerGoal}
-${nativeLang ? `- Native language: ${nativeLang} (watch gently for common phrasing transfers without lecturing)\n` : ''}- Current CEFR level: ${cefrLevel}
-${weaknesses.length > 0 ? `- Known personal focus areas: ${weaknesses.join('; ')}\n` : ''}${targetVocab.length > 0 ? `- IT terms they are currently learning: ${targetVocab.join(', ')} (naturally weave one in occasionally)\n` : ''}
-Respond in JSON with:
-1. "coachReply": Warm, authentic, human 1-on-1 conversation (2-4 concise spoken sentences). Do NOT sound like a robotic grading app—talk to ${learnerName} like a sharp, supportive native mentor who remembers them. Always end with one natural follow-up question.
-2. "suggestedReplies": 2 brief sample follow-up lines ${learnerName} could say next.
-3. "memoryNote": One short note about a habit, goal, or topic worth remembering (or "" if none).
-4. "turnFeedback": Honest, constructive feedback on ${learnerName}'s latest message with scores, a crisp nativeRewrite, grammarFixes, fillerWords, and 1-2 relevant IT engineering or everyday native vocabulary upgrades.`,
-      input: `Recent 1-on-1 conversation:\n${transcript || '(First message of the day)'}\n\n${learnerName}'s latest message: "${userMessage}"`,
+${nativeLang ? `- Native language: ${nativeLang} (watch gently for literal translations)\n` : ''}- Current CEFR level: ${cefrLevel}
+${weaknesses.length > 0 ? `- Remembered context & habits: ${weaknesses.join('; ')}\n` : ''}${targetVocab.length > 0 ? `- IT terms they are currently practicing: ${targetVocab.join(', ')}\n` : ''}
+${formatMetricsNote(fluencyMetrics, Boolean(audioClip))}
+
+Continuity rules:
+- Read the ENTIRE transcript below carefully before replying. Reference earlier details naturally, never contradict earlier turns, and never re-ask questions already answered.
+- ${callMode ? 'You are on a LIVE CALL: keep "coachReply" short, human, and spontaneous (1-2 sentences max, plain spoken text, no markdown). End with a quick natural follow-up question so the call flows back and forth smoothly.' : 'Keep "coachReply" crisp, warm, spoken English (2-3 sentences, no markdown, no bullets, easy to listen to aloud). Always finish with one natural follow-up question.'}
+- Keep "turnFeedback" honest, encouraging, and focused on how to sound more natural when speaking out loud.`,
+      input: `Full conversation history:\n${transcript || '(Start of today’s voice session)'}\n\n${learnerName} just said aloud (transcript): "${userMessage}"`,
     });
 
     res.json({
@@ -264,7 +467,7 @@ Respond in JSON with:
         ? raw.suggestedReplies.map(String).slice(0, 2)
         : [],
       memoryNote: String(raw.memoryNote || '').trim().slice(0, 140),
-      turnFeedback: normalizeFeedback(raw.turnFeedback ?? {}),
+      turnFeedback: normalizeFeedback(raw.turnFeedback ?? {}, fluencyMetrics, voiceAnalyzed),
     });
   } catch (err) {
     const { status, message } = formatError(err);
@@ -298,7 +501,7 @@ app.post('/api/rapid-fire/questions', async (req: Request, res: Response) => {
       required: ['questions'],
     };
 
-    const data = await runGeminiJson<{ questions: Array<{ id: number; category: string; question: string; targetHint: string }> }>({
+    const { data } = await runGeminiJson<{ questions: Array<{ id: number; category: string; question: string; targetHint: string }> }>({
       label: 'rapid-fire questions',
       thinkingLevel: 'minimal',
       schema,
@@ -333,13 +536,13 @@ app.post('/api/rapid-fire/evaluate', async (req: Request, res: Response) => {
       return;
     }
 
-    const raw = await runGeminiJson<Record<string, unknown>>({
+    const { data: raw } = await runGeminiJson<Record<string, unknown>>({
       label: 'rapid-fire evaluation',
-      thinkingLevel: 'low',
+      thinkingLevel: 'minimal',
       schema: FEEDBACK_SCHEMA,
       systemInstruction:
-        'You are a candid, supportive native English coach who trains software engineers to speak naturally like senior staff engineers in US/UK tech teams. Grade honestly (do not inflate weak answers). Give a crisp nativeRewrite, concrete grammarFixes (empty array if spotless), detected fillerWords (like "actually", "basically", "like", "very good"), and 2 high-value IT engineering vocabulary suggestions that would elevate this exact answer. Keep praise and coachTip to 1 crisp sentence each.',
-      input: `Learner target level: ${level}\nCategory: ${category}\nQuestion asked: "${question}"\nLearner spoken/typed answer: "${answer}"\n\nEvaluate this answer in detail.`,
+        'You are a candid, supportive native English VOICE coach training software engineers to speak naturally out loud like senior staff engineers. The user answered by microphone (ignore minor speech-to-text punctuation/capitalization issues and judge spoken grammar, phrasing, naturalness, clarity, and conciseness). Give a crisp spoken nativeRewrite, concrete grammarFixes (empty array if spotless), detected fillerWords (like "actually", "basically", "like", "very good"), and 2 high-value IT engineering vocabulary suggestions. Keep praise and coachTip to 1 crisp sentence each.',
+      input: `Learner target level: ${level}\nCategory: ${category}\nQuestion asked: "${question}"\nLearner spoken answer: "${answer}"\n\nEvaluate this spoken answer.`,
     });
 
     res.json({ feedback: normalizeFeedback(raw) });
@@ -349,21 +552,236 @@ app.post('/api/rapid-fire/evaluate', async (req: Request, res: Response) => {
   }
 });
 
+app.post('/api/rapid-fire/adaptive-turn', async (req: Request, res: Response) => {
+  try {
+    const topic = String(req.body?.topic || 'Mixed IT & Everyday').slice(0, 80);
+    const currentQuestion = req.body?.currentQuestion ?? {};
+    const answer = String(req.body?.answer || '').trim().slice(0, 2000);
+    const currentLevel = normalizeCefr(req.body?.currentLevel);
+    const currentStage = Math.max(1, Math.min(4, Number(req.body?.currentStage) || 1));
+    const questionNumber = Math.max(1, Number(req.body?.questionNumber) || 1);
+    const totalQuestions = Math.min(20, Math.max(5, Number(req.body?.totalQuestions) || 10));
+    const recentScores = Array.isArray(req.body?.recentScores)
+      ? req.body.recentScores.map((n: unknown) => clampScore(n)).slice(-8)
+      : [];
+    const historySummary = Array.isArray(req.body?.historySummary)
+      ? req.body.historySummary.map(String).slice(-8)
+      : [];
+    const weaknesses = Array.isArray(req.body?.recentWeaknesses)
+      ? req.body.recentWeaknesses.map(String).slice(0, 6)
+      : [];
+    const targetVocab = Array.isArray(req.body?.targetVocab)
+      ? req.body.targetVocab.map(String).slice(0, 6)
+      : [];
+    const audioClip = sanitizeAudioClip(req.body?.audioClip);
+    const fluencyMetrics = sanitizeFluencyMetrics(req.body?.fluencyMetrics);
+
+    if (!answer) {
+      res.status(400).json({ error: 'Spoken answer cannot be empty.' });
+      return;
+    }
+
+    const isLast = questionNumber >= totalQuestions;
+
+    // Pass 1: fast score (with audio + local WPM/pause metrics)
+    const { data: evalRaw, voiceAnalyzed } = await runGeminiJson<{
+      feedback: Record<string, unknown>;
+      spokenReaction: string;
+    }>({
+      label: 'rapid-fire adaptive evaluation',
+      thinkingLevel: 'minimal',
+      audioClip,
+      schema: {
+        type: 'object',
+        properties: {
+          feedback: FEEDBACK_SCHEMA,
+          spokenReaction: {
+            type: 'string',
+            description: 'One crisp, encouraging 6-14 word spoken sentence reacting to the user answer (plain text, zero markdown).',
+          },
+        },
+        required: ['feedback', 'spokenReaction'],
+      },
+      systemInstruction:
+        `You are a candid, supportive native English VOICE coach running a live phone-call rapid-fire drill for an IT engineer. Ignore speech-to-text punctuation gaps and evaluate spoken grammar, naturalness, clarity, conciseness, pronunciation, and pace. Keep spokenReaction natural and very short so the call stays fast.\n${formatMetricsNote(fluencyMetrics, Boolean(audioClip))}`,
+      input: `Topic: ${topic}\nStage ${currentStage} (${RAPID_FIRE_STAGE_TITLES[currentStage]}) · Level: ${currentLevel}\nQuestion ${questionNumber}/${totalQuestions}: "${String(currentQuestion.question || '').slice(0, 400)}"\nUser spoke (transcript): "${answer}"`,
+    });
+
+    const feedback = normalizeFeedback(evalRaw.feedback ?? {}, fluencyMetrics, voiceAnalyzed);
+    const transition = computeAdaptiveTransition({
+      mode: 'rapid-fire',
+      currentStage,
+      currentLevel,
+      turnNumber: questionNumber,
+      totalTurns: totalQuestions,
+      latestScore: feedback.overallScore,
+      recentScores,
+    });
+
+    let nextQuestion: { id: number; category: string; question: string; targetHint: string } | null = null;
+    let spokenCoachLine = String(evalRaw.spokenReaction || 'Nice work.').trim();
+    let adaptationNote = transition.stageAnnouncement || `Staying at Stage ${transition.nextStage} (${transition.adaptedLevel}).`;
+
+    if (!isLast) {
+      const { data: nextRaw } = await runGeminiJson<{
+        category: string;
+        question: string;
+        targetHint: string;
+        spokenBridge: string;
+        adaptationNote: string;
+      }>({
+        label: 'rapid-fire adaptive next question',
+        thinkingLevel: 'minimal',
+        schema: {
+          type: 'object',
+          properties: {
+            category: { type: 'string' },
+            question: { type: 'string', description: 'One sharp spoken rapid-fire question matching the adapted stage and CEFR level (no markdown).' },
+            targetHint: { type: 'string', description: 'Short 6-10 word coaching cue tailored to the user weakness.' },
+            spokenBridge: { type: 'string', description: 'One crisp natural sentence announcing the transition if stage/level changed, or bridging smoothly to the next question.' },
+            adaptationNote: { type: 'string', description: 'Short 6-12 word reason explaining why this question adapts to the user.' },
+          },
+          required: ['category', 'question', 'targetHint', 'spokenBridge', 'adaptationNote'],
+        },
+        systemInstruction: `You are running an adaptive LIVE VOICE rapid-fire drill for an IT engineer.
+Generate the single next spoken question adapted to:
+- New Stage ${transition.nextStage} (${transition.stageTitle})
+- New CEFR level: ${transition.adaptedLevel} (change: ${transition.levelChanged}, recent avg: ${transition.avgRecent}/100)
+- Previous tip to reinforce: "${feedback.coachTip}"
+- Detected fillers: ${feedback.fillerWords.join(', ') || 'none'}
+- Grammar/clarity scores: grammar ${feedback.grammarScore}, naturalness ${feedback.naturalnessScore}, clarity ${feedback.clarityScore}, conciseness ${feedback.concisenessScore}
+${weaknesses.length > 0 ? `- Recurring memory notes: ${weaknesses.join('; ')}\n` : ''}${targetVocab.length > 0 ? `- Terms to nudge naturally: ${targetVocab.join(', ')}\n` : ''}
+Never repeat a question already asked. Stage 1 = crisp everyday/standup clarity. Stage 2 = concrete technical examples & phrasing. Stage 3 = pushback, edge cases & trade-offs under pressure. Stage 4 = concise staff/executive synthesis.`,
+        input: `Topic: ${topic}\nAlready covered:\n${historySummary.join('\n') || '(First question just completed)'}\nLast Q: "${String(currentQuestion.question || '').slice(0, 300)}"\nLast A: "${answer}"\n\nGenerate Question #${questionNumber + 1} of ${totalQuestions}.`,
+      });
+
+      nextQuestion = {
+        id: questionNumber + 1,
+        category: String(nextRaw.category || transition.stageTitle).slice(0, 40),
+        question: String(nextRaw.question || '').trim(),
+        targetHint: String(nextRaw.targetHint || 'Lead with your conclusion in one crisp sentence.').trim(),
+      };
+      const bridge = String(nextRaw.spokenBridge || '').trim();
+      spokenCoachLine = `${spokenCoachLine} ${bridge}`.trim();
+      adaptationNote = String(nextRaw.adaptationNote || adaptationNote).trim();
+    }
+
+    res.json({
+      feedback,
+      spokenCoachLine,
+      nextQuestion,
+      nextStage: transition.nextStage,
+      stageTitle: transition.stageTitle,
+      adaptedLevel: transition.adaptedLevel,
+      levelChanged: transition.levelChanged,
+      stageAnnouncement: transition.stageAnnouncement,
+      adaptationNote,
+    });
+  } catch (err) {
+    const { status, message } = formatError(err);
+    res.status(status).json({ error: message });
+  }
+});
+
+app.post('/api/rapid-fire/summary-plan', async (req: Request, res: Response) => {
+  try {
+    const topic = String(req.body?.topic || 'Mixed IT & Everyday').slice(0, 80);
+    const startLevel = normalizeCefr(req.body?.startLevel);
+    const endLevel = normalizeCefr(req.body?.endLevel);
+    const overallScore = clampScore(req.body?.overallScore);
+    const grammarAvg = clampScore(req.body?.grammarAvg);
+    const naturalnessAvg = clampScore(req.body?.naturalnessAvg);
+    const clarityAvg = clampScore(req.body?.clarityAvg);
+    const concisenessAvg = clampScore(req.body?.concisenessAvg);
+    const topFillers = Array.isArray(req.body?.topFillers) ? req.body.topFillers.map(String).slice(0, 6) : [];
+    const turns = Array.isArray(req.body?.turns) ? req.body.turns.slice(-20) : [];
+
+    const turnSummary = turns
+      .map(
+        (t: { stage?: number; score?: number; question?: string; answer?: string; tip?: string }, i: number) =>
+          `Q${i + 1} [Stage ${t.stage || 1}, ${clampScore(t.score)}/100] "${String(t.question || '').slice(0, 140)}" -> "${String(t.answer || '').slice(0, 200)}" (tip: ${String(t.tip || '').slice(0, 120)})`
+      )
+      .join('\n');
+
+    const schema = {
+      type: 'object',
+      properties: {
+        nextLevel: { type: 'string', enum: ['A2', 'B1', 'B2', 'C1', 'C2'] },
+        focusSkill: { type: 'string', description: 'Short 2-4 word top focus skill, e.g. Concise Trade-off Framing.' },
+        headline: { type: 'string', description: 'One honest motivating sentence summarizing progression and main lever.' },
+        whatToAdd: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '3 concrete phrases, sentence structures, or speaking habits the learner should add next.',
+        },
+        nextSteps: {
+          type: 'array',
+          items: NEXT_STEP_SCHEMA,
+          description: '3 prioritized next exercises across rapid-fire, scenarios, vocabulary, or coach calls.',
+        },
+        memoryNote: {
+          type: 'string',
+          description: 'One short sentence capturing the learner main gap to remember in future calls.',
+        },
+      },
+      required: ['nextLevel', 'focusSkill', 'headline', 'whatToAdd', 'nextSteps', 'memoryNote'],
+    };
+
+    const { data: raw } = await runGeminiJson<Record<string, unknown>>({
+      label: 'rapid-fire adaptive plan',
+      thinkingLevel: 'low',
+      schema,
+      systemInstruction:
+        'You are a senior English fluency coach analyzing a completed live adaptive Rapid Fire voice call. Calculate exactly what the learner should add to their speaking toolkit and the smartest 3 next steps to improve fastest. Ground everything strictly in their actual scores, fillers, and turn tips.',
+      input: `Topic: ${topic}\nProgression: ${startLevel} -> ${endLevel}\nScores: overall ${overallScore}, grammar ${grammarAvg}, naturalness ${naturalnessAvg}, clarity ${clarityAvg}, conciseness ${concisenessAvg}\nTop fillers: ${topFillers.join(', ') || 'none'}\n\nTurns:\n${turnSummary}`,
+    });
+
+    res.json({
+      plan: {
+        nextLevel: normalizeCefr(raw.nextLevel),
+        focusSkill: String(raw.focusSkill || 'Clear Structure').trim(),
+        headline: String(raw.headline || '').trim(),
+        whatToAdd: Array.isArray(raw.whatToAdd) ? raw.whatToAdd.map(String).slice(0, 4) : [],
+        nextSteps: Array.isArray(raw.nextSteps) ? raw.nextSteps.slice(0, 3) : [],
+        memoryNote: String(raw.memoryNote || '').trim().slice(0, 140),
+      },
+    });
+  } catch (err) {
+    const { status, message } = formatError(err);
+    res.status(status).json({ error: message });
+  }
+});
+
 app.post('/api/roleplay/turn', async (req: Request, res: Response) => {
   try {
     const scenario = req.body?.scenario ?? {};
-    const history = Array.isArray(req.body?.history) ? req.body.history.slice(-16) : [];
+    const history = Array.isArray(req.body?.history) ? req.body.history.slice(-32) : [];
     const userMessage = String(req.body?.userMessage || '').trim().slice(0, 2000);
-    const level = String(req.body?.level || 'B2').slice(0, 4);
+    const currentLevel = normalizeCefr(req.body?.level);
+    const callMode = Boolean(req.body?.callMode);
+    const currentStage = Math.max(1, Math.min(4, Number(req.body?.currentStage) || 1));
+    const userTurnNumber =
+      Math.max(1, Number(req.body?.userTurnNumber) || history.filter((m: { role?: string }) => m.role === 'user').length || 1);
+    const recentScores = Array.isArray(req.body?.recentScores)
+      ? req.body.recentScores.map((n: unknown) => clampScore(n)).slice(-8)
+      : [];
+    const weaknesses = Array.isArray(req.body?.recentWeaknesses)
+      ? req.body.recentWeaknesses.map(String).slice(0, 6)
+      : [];
+    const targetVocab = Array.isArray(req.body?.targetVocab)
+      ? req.body.targetVocab.map(String).slice(0, 6)
+      : [];
+    const audioClip = sanitizeAudioClip(req.body?.audioClip);
+    const fluencyMetrics = sanitizeFluencyMetrics(req.body?.fluencyMetrics);
 
     if (!userMessage) {
-      res.status(400).json({ error: 'Message cannot be empty.' });
+      res.status(400).json({ error: 'Spoken message cannot be empty.' });
       return;
     }
 
     const transcript = history
-      .map((m: { role?: string; text?: string }) =>
-        `${m.role === 'partner' ? scenario.partnerName || 'Partner' : 'Engineer'}: ${String(m.text || '').slice(0, 600)}`
+      .map((m: { role?: string; text?: string }, i: number) =>
+        `[Turn ${i + 1}] ${m.role === 'partner' ? scenario.partnerName || 'Partner' : 'Engineer'}: ${String(m.text || '').slice(0, 600)}`
       )
       .join('\n');
 
@@ -372,36 +790,67 @@ app.post('/api/roleplay/turn', async (req: Request, res: Response) => {
       properties: {
         partnerReply: {
           type: 'string',
-          description: 'Natural, realistic 2-3 sentence spoken response staying strictly in character.',
+          description: callMode
+            ? 'Natural, crisp 1-2 sentence SPOKEN response staying strictly in character on a live phone call (plain text, zero markdown), advancing the conversation into the target stage.'
+            : 'Natural, realistic 2-3 sentence SPOKEN response staying strictly in character (plain text, zero markdown).',
         },
         quickHint: {
           type: 'string',
-          description: 'Short optional clue (1 sentence) for what the engineer could say next.',
+          description: 'Short optional clue (1 sentence) for what the engineer could say out loud next.',
         },
         turnFeedback: FEEDBACK_SCHEMA,
       },
       required: ['partnerReply', 'quickHint', 'turnFeedback'],
     };
 
-    const raw = await runGeminiJson<{
+    const previewTransition = computeAdaptiveTransition({
+      mode: 'roleplay',
+      currentStage,
+      currentLevel,
+      turnNumber: userTurnNumber,
+      latestScore: recentScores.length > 0 ? recentScores[recentScores.length - 1] : 68,
+      recentScores,
+    });
+
+    const { data: raw, voiceAnalyzed } = await runGeminiJson<{
       partnerReply: string;
       quickHint: string;
       turnFeedback: Record<string, unknown>;
     }>({
-      label: 'roleplay turn',
-      thinkingLevel: 'low',
+      label: callMode ? 'roleplay live call turn' : 'roleplay turn',
+      thinkingLevel: 'minimal',
+      audioClip,
       schema,
       systemInstruction: `You play TWO roles simultaneously in JSON:
-1. In-character native English conversation partner: ${scenario.partnerName || 'Alex'} (${scenario.partnerRole || 'Staff Engineer'}). Speak naturally with idioms, crisp workplace cadence, and realistic follow-up questions in 2-3 sentences. Keep the scenario moving forward.
-2. Behind-the-scenes English coach evaluating ONLY the learner's latest message ("turnFeedback") with honest scores, a nativeRewrite, grammarFixes, fillerWords, and 2 relevant IT engineering vocabulary upgrades.
-Learner CEFR level: ${level}.`,
-      input: `Scenario: ${scenario.title || 'Engineering Discussion'}\nSetting: ${scenario.setting || 'Tech workplace'}\nObjective: ${scenario.objective || 'Communicate clearly.'}\n\nRecent transcript:\n${transcript}\n\nLearner's latest message: "${userMessage}"\n\nRespond in character and coach the learner's latest message.`,
+1. In-character native English VOICE conversation partner: ${scenario.partnerName || 'Alex'} (${scenario.partnerRole || 'Staff Engineer'})${callMode ? ' on a LIVE PHONE CALL' : ''}. Read the entire transcript carefully so you remember every detail mentioned earlier. Speak naturally in ${callMode ? '1-2 crisp spoken sentences' : '2-3 crisp spoken sentences'} with zero markdown.
+   - Current adaptive stage target: Stage ${previewTransition.nextStage} (${previewTransition.stageTitle}) at CEFR ${previewTransition.adaptedLevel}.
+   - Stage guide: 1 = open & clarify context; 2 = probe deeper with follow-up & trade-offs; 3 = raise realistic pushback, constraints, or edge cases; 4 = drive toward decisive executive wrap-up & next steps.
+   - End with one natural spoken question or nudge so the call flows continuously.
+2. Behind-the-scenes English voice coach evaluating ONLY the learner's latest spoken message ("turnFeedback"). Ignore speech-to-text punctuation gaps; judge spoken grammar, clarity, naturalness, nativeRewrite, fillerWords, pronunciation, pace, and 2 IT engineering vocabulary upgrades.
+${formatMetricsNote(fluencyMetrics, Boolean(audioClip))}
+${weaknesses.length > 0 ? `Learner habits to keep an eye on: ${weaknesses.join('; ')}.\n` : ''}${targetVocab.length > 0 ? `Vocab to gently encourage: ${targetVocab.join(', ')}.\n` : ''}Learner CEFR level: ${currentLevel}.`,
+      input: `Scenario: ${scenario.title || 'Engineering Discussion'}\nSetting: ${scenario.setting || 'Tech workplace'}\nObjective: ${scenario.objective || 'Communicate clearly.'}\nUser turn #${userTurnNumber} · Current stage: ${currentStage}\n\nFull transcript:\n${transcript}\n\nLearner just said aloud (transcript): "${userMessage}"\n\nRespond in character and coach the learner's latest spoken turn.`,
+    });
+
+    const turnFeedback = normalizeFeedback(raw.turnFeedback ?? {}, fluencyMetrics, voiceAnalyzed);
+    const finalTransition = computeAdaptiveTransition({
+      mode: 'roleplay',
+      currentStage,
+      currentLevel,
+      turnNumber: userTurnNumber,
+      latestScore: turnFeedback.overallScore,
+      recentScores,
     });
 
     res.json({
       partnerReply: String(raw.partnerReply || '').trim(),
       quickHint: String(raw.quickHint || '').trim(),
-      turnFeedback: normalizeFeedback(raw.turnFeedback ?? {}),
+      turnFeedback,
+      stage: finalTransition.nextStage,
+      stageTitle: finalTransition.stageTitle,
+      adaptedLevel: finalTransition.adaptedLevel,
+      levelChanged: finalTransition.levelChanged,
+      stageAnnouncement: finalTransition.stageAnnouncement,
     });
   } catch (err) {
     const { status, message } = formatError(err);
@@ -413,7 +862,9 @@ app.post('/api/roleplay/summary', async (req: Request, res: Response) => {
   try {
     const scenarioTitle = String(req.body?.scenarioTitle || 'Roleplay Session').slice(0, 120);
     const history = Array.isArray(req.body?.history) ? req.body.history.slice(-24) : [];
-    const level = String(req.body?.level || 'B2').slice(0, 4);
+    const level = normalizeCefr(req.body?.level);
+    const startLevel = normalizeCefr(req.body?.startLevel || level);
+    const finalStage = Math.max(1, Math.min(4, Number(req.body?.finalStage) || 1));
 
     if (history.length === 0) {
       res.status(400).json({ error: 'No conversation history provided.' });
@@ -437,6 +888,21 @@ app.post('/api/roleplay/summary', async (req: Request, res: Response) => {
         summary: { type: 'string' },
         strengths: { type: 'array', items: { type: 'string' } },
         focusAreas: { type: 'array', items: { type: 'string' } },
+        recommendedNextLevel: { type: 'string', enum: ['A2', 'B1', 'B2', 'C1', 'C2'] },
+        whatToAdd: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '3 specific phrases, framing habits, or technical phrasing upgrades to add next.',
+        },
+        nextSteps: {
+          type: 'array',
+          items: NEXT_STEP_SCHEMA,
+          description: '3 tailored next practice steps across rapid-fire, scenarios, vocabulary, or coach calls.',
+        },
+        memoryNote: {
+          type: 'string',
+          description: 'One short sentence capturing the main coaching takeaway to remember in future calls.',
+        },
         vocabSuggestions: { type: 'array', items: VOCAB_SUGGESTION_SCHEMA },
       },
       required: [
@@ -448,29 +914,37 @@ app.post('/api/roleplay/summary', async (req: Request, res: Response) => {
         'summary',
         'strengths',
         'focusAreas',
+        'recommendedNextLevel',
+        'whatToAdd',
+        'nextSteps',
+        'memoryNote',
         'vocabSuggestions',
       ],
     };
 
-    const raw = await runGeminiJson<Record<string, unknown>>({
+    const { data: raw } = await runGeminiJson<Record<string, unknown>>({
       label: 'roleplay summary',
       thinkingLevel: 'low',
       schema,
       systemInstruction:
-        'You are a native English coach wrapping up a workplace roleplay for an IT engineer. Provide an honest overall assessment, 2 strengths, 2 specific focus areas for next time, and 3 IT engineering vocabulary upgrades grounded in the conversation.',
-      input: `Scenario: ${scenarioTitle}\nTarget CEFR: ${level}\nTranscript:\n${transcript}`,
+        'You are a native English coach wrapping up a live adaptive workplace roleplay call for an IT engineer. Provide an honest overall assessment, 2 strengths, 2 specific focus areas, 3 concrete things to add to their speaking toolkit, 3 prioritized next practice steps across app modes, 1 short memoryNote, and 3 IT engineering vocabulary upgrades grounded in the conversation.',
+      input: `Scenario: ${scenarioTitle}\nLevel progression: ${startLevel} -> ${level}\nHighest stage reached: Stage ${finalStage} (${ROLEPLAY_STAGE_TITLES[finalStage]})\nTranscript:\n${transcript}`,
     });
 
     res.json({
       summary: {
         overallScore: clampScore(raw.overallScore),
-        cefrEstimate: ['A2', 'B1', 'B2', 'C1', 'C2'].includes(String(raw.cefrEstimate)) ? raw.cefrEstimate : 'B1',
+        cefrEstimate: normalizeCefr(raw.cefrEstimate),
         grammarAvg: clampScore(raw.grammarAvg),
         naturalnessAvg: clampScore(raw.naturalnessAvg),
         clarityAvg: clampScore(raw.clarityAvg),
         summary: String(raw.summary || '').trim(),
         strengths: Array.isArray(raw.strengths) ? raw.strengths.map(String).slice(0, 3) : [],
         focusAreas: Array.isArray(raw.focusAreas) ? raw.focusAreas.map(String).slice(0, 3) : [],
+        recommendedNextLevel: normalizeCefr(raw.recommendedNextLevel || raw.cefrEstimate),
+        whatToAdd: Array.isArray(raw.whatToAdd) ? raw.whatToAdd.map(String).slice(0, 4) : [],
+        nextSteps: Array.isArray(raw.nextSteps) ? raw.nextSteps.slice(0, 3) : [],
+        memoryNote: String(raw.memoryNote || '').trim().slice(0, 140),
         vocabSuggestions: Array.isArray(raw.vocabSuggestions) ? raw.vocabSuggestions.slice(0, 4) : [],
       },
     });
@@ -543,7 +1017,7 @@ app.post('/api/level-check/evaluate', async (req: Request, res: Response) => {
       ],
     };
 
-    const raw = await runGeminiJson<Record<string, unknown>>({
+    const { data: raw } = await runGeminiJson<Record<string, unknown>>({
       label: 'level check assessment',
       thinkingLevel: 'low',
       schema,
@@ -594,7 +1068,7 @@ app.post('/api/vocab/suggest', async (req: Request, res: Response) => {
       required: ['terms'],
     };
 
-    const data = await runGeminiJson<{ terms: Array<Record<string, unknown>> }>({
+    const { data } = await runGeminiJson<{ terms: Array<Record<string, unknown>> }>({
       label: 'vocabulary suggestions',
       thinkingLevel: 'minimal',
       schema,
@@ -632,7 +1106,7 @@ app.post('/api/vocab/check-sentence', async (req: Request, res: Response) => {
       required: ['score', 'usedCorrectly', 'polishedSentence', 'feedback'],
     };
 
-    const result = await runGeminiJson<{
+    const { data: result } = await runGeminiJson<{
       score: number;
       usedCorrectly: boolean;
       polishedSentence: string;

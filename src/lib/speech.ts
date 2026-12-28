@@ -73,19 +73,21 @@ export function stopSpeaking(): void {
   }
 }
 
-export function useSpeechInput(onTranscriptAppend: (text: string) => void) {
+export function useSpeechInput(onTranscriptAppend: (text: string) => void, accent: string = 'en-US') {
   const [supported] = useState<boolean>(() => isSpeechRecognitionSupported());
   const [isListening, setIsListening] = useState(false);
   const [interimText, setInterimText] = useState('');
   const [error, setError] = useState<string | null>(null);
   const recRef = useRef<SpeechRecognitionInstance | null>(null);
   const callbackRef = useRef(onTranscriptAppend);
+  const latestInterimRef = useRef('');
 
   useEffect(() => {
     callbackRef.current = onTranscriptAppend;
   }, [onTranscriptAppend]);
 
-  const stop = useCallback(() => {
+  const stop = useCallback((): string => {
+    const trailing = latestInterimRef.current;
     try {
       recRef.current?.stop();
     } catch {
@@ -93,16 +95,15 @@ export function useSpeechInput(onTranscriptAppend: (text: string) => void) {
     }
     setIsListening(false);
     setInterimText('');
+    latestInterimRef.current = '';
+    return trailing;
   }, []);
 
-  const toggle = useCallback(() => {
-    if (isListening) {
-      stop();
-      return;
-    }
+  const start = useCallback(() => {
+    if (isListening) return;
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) {
-      setError('Voice input is not supported in this browser. Type your response directly.');
+      setError('Voice recognition needs Chrome, Edge, or Safari with microphone access.');
       return;
     }
     setError(null);
@@ -111,7 +112,7 @@ export function useSpeechInput(onTranscriptAppend: (text: string) => void) {
     const recognition = new Ctor();
     recognition.continuous = true;
     recognition.interimResults = true;
-    recognition.lang = 'en-US';
+    recognition.lang = accent;
 
     recognition.onresult = (event: SpeechRecognitionEventLike) => {
       let interim = '';
@@ -128,22 +129,25 @@ export function useSpeechInput(onTranscriptAppend: (text: string) => void) {
       if (finalChunk.trim()) {
         callbackRef.current(finalChunk.trim());
       }
+      latestInterimRef.current = interim.trim();
       setInterimText(interim.trim());
     };
 
     recognition.onerror = (evt) => {
       if (evt.error === 'not-allowed' || evt.error === 'service-not-allowed') {
-        setError('Microphone permission denied. Enable mic access or type your answer.');
+        setError('Microphone permission blocked. Please allow microphone access in your browser settings.');
       } else if (evt.error !== 'no-speech' && evt.error !== 'aborted') {
-        setError(`Voice capture paused (${evt.error || 'unknown'}). You can keep typing.`);
+        setError(`Voice capture paused (${evt.error || 'unknown'}). Tap the microphone to speak again.`);
       }
       setIsListening(false);
       setInterimText('');
+      latestInterimRef.current = '';
     };
 
     recognition.onend = () => {
       setIsListening(false);
       setInterimText('');
+      latestInterimRef.current = '';
     };
 
     recRef.current = recognition;
@@ -151,10 +155,18 @@ export function useSpeechInput(onTranscriptAppend: (text: string) => void) {
       recognition.start();
       setIsListening(true);
     } catch {
-      setError('Could not start microphone. Type your response directly.');
+      setError('Could not start microphone. Tap again or check browser mic permissions.');
       setIsListening(false);
     }
-  }, [isListening, stop]);
+  }, [accent, isListening]);
+
+  const toggle = useCallback(() => {
+    if (isListening) {
+      stop();
+    } else {
+      start();
+    }
+  }, [isListening, start, stop]);
 
   useEffect(() => {
     return () => {
@@ -166,5 +178,5 @@ export function useSpeechInput(onTranscriptAppend: (text: string) => void) {
     };
   }, []);
 
-  return { supported, isListening, interimText, error, toggle, stop };
+  return { supported, isListening, interimText, error, start, toggle, stop };
 }

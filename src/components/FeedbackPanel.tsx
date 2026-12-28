@@ -69,6 +69,33 @@ export function FeedbackPanel({
         })}
       </div>
 
+      {/* Vocal delivery & heard audio metrics */}
+      {(feedback.fluencyMetrics || feedback.pronunciationNote || feedback.toneAndPaceNote) && (
+        <div className="border-t border-[#E5E7EB] pt-4 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="text-xs font-semibold text-[#0F172A]">
+              Voice &amp; fluency{feedback.voiceAnalyzed ? ' (audio heard)' : ' (timing metrics)'}
+            </h4>
+            {feedback.fluencyMetrics && (
+              <span className="font-mono text-[11px] text-[#475569]">
+                {feedback.fluencyMetrics.wpm} WPM · {feedback.fluencyMetrics.pauseCount} pauses
+                {feedback.fluencyMetrics.longestPauseSec > 0 ? ` · max ${feedback.fluencyMetrics.longestPauseSec}s` : ''}
+              </span>
+            )}
+          </div>
+          {feedback.pronunciationNote && (
+            <p className="text-xs leading-relaxed text-[#334155]">
+              <span className="font-medium text-[#0F52BA]">Pronunciation:</span> {feedback.pronunciationNote}
+            </p>
+          )}
+          {feedback.toneAndPaceNote && (
+            <p className="text-xs leading-relaxed text-[#334155]">
+              <span className="font-medium text-[#0F172A]">Pace &amp; tone:</span> {feedback.toneAndPaceNote}
+            </p>
+          )}
+        </div>
+      )}
+
       {/* Native Engineer Rewrite */}
       <div className="border-t border-[#E5E7EB] pt-5">
         <div className="flex items-center justify-between gap-2">

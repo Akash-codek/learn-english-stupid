@@ -71,6 +71,22 @@ export interface GrammarFix {
   reason: string;
 }
 
+export interface AudioClipPayload {
+  mimeType: string;
+  data: string;
+}
+
+export interface FluencyMetrics {
+  wpm: number;
+  durationSec: number;
+  wordCount: number;
+  pauseCount: number;
+  longestPauseSec: number;
+  speakingRatio: number;
+  volumeConsistency: 'steady' | 'soft' | 'uneven';
+  paceLabel: 'Slow & hesitant' | 'Natural pace' | 'Fast' | 'Rushed';
+}
+
 export interface AnswerFeedback {
   overallScore: number;
   grammarScore: number;
@@ -84,6 +100,10 @@ export interface AnswerFeedback {
   grammarFixes: GrammarFix[];
   fillerWords: string[];
   vocabSuggestions: VocabSuggestion[];
+  pronunciationNote?: string;
+  toneAndPaceNote?: string;
+  fluencyMetrics?: FluencyMetrics;
+  voiceAnalyzed?: boolean;
 }
 
 export interface RapidFireTurnRecord {
@@ -100,6 +120,43 @@ export type RapidFireTopic =
   | 'Behavioral & Leadership'
   | 'Daily Standup'
   | 'Debugging & Incidents';
+
+export interface AdaptiveNextStep {
+  title: string;
+  reason: string;
+  targetType: 'rapid-fire' | 'scenarios' | 'vocabulary' | 'coach';
+  recommendedLevel: CEFRLevel;
+}
+
+export interface StageEvent {
+  turnNumber: number;
+  stage: number;
+  stageTitle: string;
+  level: CEFRLevel;
+  change: 'up' | 'down' | 'same';
+  reason: string;
+}
+
+export interface RapidFireAdaptiveTurnResponse {
+  feedback: AnswerFeedback;
+  spokenCoachLine: string;
+  nextQuestion: RapidFireQuestion | null;
+  nextStage: number;
+  stageTitle: string;
+  adaptedLevel: CEFRLevel;
+  levelChanged: 'up' | 'down' | 'same';
+  stageAnnouncement: string;
+  adaptationNote: string;
+}
+
+export interface RapidFireSummaryPlan {
+  nextLevel: CEFRLevel;
+  focusSkill: string;
+  headline: string;
+  whatToAdd: string[];
+  nextSteps: AdaptiveNextStep[];
+  memoryNote: string;
+}
 
 export interface RoleplayScenario {
   id: string;
@@ -129,6 +186,11 @@ export interface RoleplayTurnResponse {
   partnerReply: string;
   quickHint: string;
   turnFeedback: AnswerFeedback;
+  stage: number;
+  stageTitle: string;
+  adaptedLevel: CEFRLevel;
+  levelChanged: 'up' | 'down' | 'same';
+  stageAnnouncement: string;
 }
 
 export interface RoleplaySummaryResponse {
@@ -140,6 +202,10 @@ export interface RoleplaySummaryResponse {
   summary: string;
   strengths: string[];
   focusAreas: string[];
+  recommendedNextLevel: CEFRLevel;
+  whatToAdd: string[];
+  nextSteps: AdaptiveNextStep[];
+  memoryNote: string;
   vocabSuggestions: VocabSuggestion[];
 }
 

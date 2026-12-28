@@ -64,6 +64,20 @@ export default function App() {
     [userState?.vocabBank]
   );
 
+  const targetVocabTerms = useMemo(
+    () => (userState?.vocabBank ?? []).filter((v) => !v.mastered).slice(0, 6).map((v) => v.term),
+    [userState?.vocabBank]
+  );
+
+  const handleAddMemoryNote = (note: string) => {
+    const clean = note.trim();
+    if (!clean) return;
+    setUserState((prev) => {
+      if (!prev || prev.memoryNotes.includes(clean)) return prev;
+      return { ...prev, memoryNotes: [...prev.memoryNotes, clean].slice(-12) };
+    });
+  };
+
   const handleCompleteOnboarding = (profile: LearnerProfile) => {
     const nextProfiles = [...profiles, profile];
     saveProfiles(nextProfiles);
@@ -218,23 +232,34 @@ export default function App() {
             onClearCoachChat={() =>
               setUserState((prev) => (prev ? { ...prev, coachChat: [] } : prev))
             }
+            onLogSession={handleSessionComplete}
             onSaveVocab={handleSaveVocab}
           />
         )}
         {activeView === 'rapid-fire' && (
           <RapidFireView
             currentLevel={userState.cefrLevel}
+            accent={userState.profile.accent}
+            recentWeaknesses={userState.memoryNotes}
+            targetVocab={targetVocabTerms}
             savedTerms={savedTerms}
             onSaveVocab={handleSaveVocab}
             onSessionComplete={handleSessionComplete}
+            onAddMemoryNote={handleAddMemoryNote}
+            onNavigate={handleNavigate}
           />
         )}
         {activeView === 'scenarios' && (
           <ScenariosView
             currentLevel={userState.cefrLevel}
+            accent={userState.profile.accent}
+            recentWeaknesses={userState.memoryNotes}
+            targetVocab={targetVocabTerms}
             savedTerms={savedTerms}
             onSaveVocab={handleSaveVocab}
             onSessionComplete={handleSessionComplete}
+            onAddMemoryNote={handleAddMemoryNote}
+            onNavigate={handleNavigate}
           />
         )}
         {activeView === 'level-check' && (

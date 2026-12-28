@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import { CheckCircle2, Circle, Loader2, Plus, Search, Trash2, Volume2 } from 'lucide-react';
 import { checkVocabSentence, fetchVocabSuggestions } from '../lib/api';
-import { speakText } from '../lib/speech';
+import { speakText, useSpeechInput } from '../lib/speech';
 import type { CEFRLevel, SentenceCheckResult, VocabCategory, VocabItem, VocabSuggestion } from '../types';
+import { VoiceControl } from './VoiceControl';
 
 interface VocabularyViewProps {
   vocabBank: VocabItem[];
@@ -53,6 +54,11 @@ export function VocabularyView({
   const [checking, setChecking] = useState(false);
   const [checkResult, setCheckResult] = useState<SentenceCheckResult | null>(null);
 
+  const handleVocabTranscript = useCallback((chunk: string) => {
+    setSentence((prev) => (prev.trim() ? `${prev.trim()} ${chunk}` : chunk));
+  }, []);
+  const speech = useSpeechInput(handleVocabTranscript);
+
   const handleGenerate = async () => {
     setGenerating(true);
     setError(null);
@@ -72,14 +78,17 @@ export function VocabularyView({
   };
 
   const handleCheckSentence = async (item: VocabItem) => {
-    if (!sentence.trim() || checking) return;
+    const trailing = speech.stop();
+    const spoken = `${sentence.trim()}${trailing.trim() ? ` ${trailing.trim()}` : ''}`.trim();
+    if (!spoken || checking) return;
+    setSentence(spoken);
     setChecking(true);
     setError(null);
     try {
       const res = await checkVocabSentence({
         term: item.term,
         definition: item.definition,
-        sentence: sentence.trim(),
+        sentence: spoken,
       });
       setCheckResult(res);
       onIncrementPractice(item.id);
@@ -285,34 +294,36 @@ export function VocabularyView({
                   </div>
                 </div>
 
-                {/* Inline Sentence Practice */}
+                {/* Inline Voice Sentence Practice */}
                 {isPracticing && (
                   <div className="mt-5 border-t border-[#E5E7EB] pt-5 space-y-3">
                     <p className="text-xs font-medium text-[#0F172A]">
-                      Use <span className="text-[#0F52BA]">{item.term}</span> in one realistic sentence from your own work:
+                      Say one realistic sentence aloud using <span className="text-[#0F52BA]">{item.term}</span>:
                     </p>
-                    <div className="flex flex-col gap-2 sm:flex-row">
-                      <input
-                        value={sentence}
-                        onChange={(e) => setSentence(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            void handleCheckSentence(item);
-                          }
-                        }}
-                        placeholder={`Example context: talk about your latest sprint using "${item.term}"…`}
-                        className="h-10 flex-1 rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-3.5 text-sm text-[#0F172A] focus:border-[#0F52BA] focus:bg-white"
-                      />
-                      <button
-                        type="button"
-                        disabled={!sentence.trim() || checking}
-                        onClick={() => handleCheckSentence(item)}
-                        className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-[#0F52BA] px-4 text-sm font-medium text-white hover:bg-[#0A3D8F] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        {checking ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-                        Check Sentence
-                      </button>
-                    </div>
+                    <VoiceControl
+                      transcript={sentence}
+                      interimText={speech.interimText}
+                      isListening={speech.isListening}
+                      supported={speech.supported}
+                      busy={checking}
+                      busyLabel="Checking usage…"
+                      error={speech.error}
+                      idleLabel="Speak Sentence"
+                      submitLabel="Check Usage"
+                      onStart={speech.start}
+                      onStop={() => {
+                        const trailing = speech.stop();
+                        if (trailing) {
+                          setSentence((prev) => (prev.trim() ? `${prev.trim()} ${trailing}` : trailing));
+                        }
+                      }}
+                      onClear={() => {
+                        speech.stop();
+                        setSentence('');
+                      }}
+                      onSubmit={() => handleCheckSentence(item)}
+                      compact
+                    />
 
                     {checkResult && (
                       <div className="rounded-lg bg-[#F8FAFC] p-4 space-y-1.5 text-xs">
